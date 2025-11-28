@@ -3,6 +3,7 @@
 # Art from Kenney.nl
 import pygame
 import random
+import math
 from os import path
 
 img_dir = path.join(path.dirname(__file__), 'img')
@@ -36,8 +37,9 @@ def draw_text(surf, text, size, x, y):
     text_rect.midtop = (x, y)
     surf.blit(text_surface, text_rect)
 
-def newmob():
+def newmob(target=None):
     m = Mob()
+    m.target = target
     all_sprites.add(m)
     mobs.add(m)
 
@@ -46,7 +48,7 @@ def draw_shield_bar(surf, x, y, pct):
         pct = 0
     BAR_LENGTH = 100
     BAR_HEIGHT = 10
-    fill = (pct / 100) * BAR_LENGTH
+    fill = (min(pct, 100) / 100) * BAR_LENGTH
     outline_rect = pygame.Rect(x, y, BAR_LENGTH, BAR_HEIGHT)
     fill_rect = pygame.Rect(x, y, fill, BAR_HEIGHT)
     pygame.draw.rect(surf, GREEN, fill_rect)
@@ -78,6 +80,17 @@ class Player(pygame.sprite.Sprite):
         self.hide_timer = pygame.time.get_ticks()
         self.power = 1
         self.power_time = pygame.time.get_ticks()
+        
+        # Skill system variables
+        self.skills = {
+            'dash': {'cooldown': 5000, 'last_used': 0, 'active': False},
+            'freeze': {'cooldown': 10000, 'last_used': 0, 'active': False},
+            'shield': {'cooldown': 8000, 'last_used': 0, 'active': False}
+        }
+        self.skill_panel_open = False
+        self.selected_skill = None
+        self.skill_active_time = 0
+        self.skill_duration = 3000  # Duration for freeze and shield skills
 
     def update(self):
         # timeout for powerups
@@ -90,20 +103,70 @@ class Player(pygame.sprite.Sprite):
             self.hidden = False
             self.rect.centerx = WIDTH / 2
             self.rect.bottom = HEIGHT - 10
+            
+        # Check for skill timeout
+        now = pygame.time.get_ticks()
+        for skill in self.skills.values():
+            if skill['active'] and now - self.skill_active_time > self.skill_duration:
+                skill['active'] = False
+
+        # Handle skill panel
+        keystate = pygame.key.get_pressed()
+        if keystate[pygame.K_q]:
+            self.skill_panel_open = not self.skill_panel_open
+            if not self.skill_panel_open:
+                self.selected_skill = None
+                
+        # Skill selection
+        if self.skill_panel_open:
+            if keystate[pygame.K_1]:
+                self.use_skill('dash')
+            elif keystate[pygame.K_2]:
+                self.use_skill('freeze')
+            elif keystate[pygame.K_3]:
+                self.use_skill('shield')
 
         self.speedx = 0
-        keystate = pygame.key.get_pressed()
-        if keystate[pygame.K_LEFT]:
-            self.speedx = -8
-        if keystate[pygame.K_RIGHT]:
-            self.speedx = 8
-        if keystate[pygame.K_SPACE]:
-            self.shoot()
+        if not self.skill_panel_open:
+            if keystate[pygame.K_LEFT]:
+                self.speedx = -8
+            if keystate[pygame.K_RIGHT]:
+                self.speedx = 8
+            if keystate[pygame.K_SPACE]:
+                self.shoot()
         self.rect.x += self.speedx
         if self.rect.right > WIDTH:
             self.rect.right = WIDTH
         if self.rect.left < 0:
             self.rect.left = 0
+            
+    def use_skill(self, skill_name):
+        # Check if skill is available (not on cooldown)
+        now = pygame.time.get_ticks()
+        if now - self.skills[skill_name]['last_used'] > self.skills[skill_name]['cooldown']:
+            # Deactivate any active skill
+            for skill in self.skills.values():
+                skill['active'] = False
+            
+            # Activate the selected skill
+            self.skills[skill_name]['active'] = True
+            self.skills[skill_name]['last_used'] = now
+            self.skill_active_time = now
+            
+            # Execute skill effect
+            if skill_name == 'dash':
+                # Dash: move player 100 pixels to the right
+                self.rect.centerx += 100
+                if self.rect.right > WIDTH:
+                    self.rect.right = WIDTH
+            elif skill_name == 'freeze':
+                # Freeze: slow down all mobs
+                for mob in mobs:
+                    mob.speedx *= 0.2
+                    mob.speedy *= 0.2
+            elif skill_name == 'shield':
+                # Shield: make player invincible
+                self.shield = 1000  # Set to high value to indicate invincibility
 
     def powerup(self):
         self.power += 1
@@ -136,9 +199,10 @@ class Player(pygame.sprite.Sprite):
 class Mob(pygame.sprite.Sprite):
     def __init__(self):
         pygame.sprite.Sprite.__init__(self)
-        self.image_orig = random.choice(meteor_images)
-        self.image_orig.set_colorkey(BLACK)
-        self.image = self.image_orig.copy()
+        # Create a simple rectangle instead of using image to ensure visibility
+        self.image = pygame.Surface((50, 50))
+        self.image.fill(RED)
+        self.image_orig = self.image.copy()
         self.rect = self.image.get_rect()
         self.radius = int(self.rect.width * .85 / 2)
         # pygame.draw.circle(self.image, RED, self.rect.center, self.radius)
@@ -149,6 +213,14 @@ class Mob(pygame.sprite.Sprite):
         self.rot = 0
         self.rot_speed = random.randrange(-8, 8)
         self.last_update = pygame.time.get_ticks()
+        
+        # AI behavior variables
+        self.behavior = 'patrol'  # patrol, chase, evade
+        self.target = None  # Target for chase/evade
+        self.patrol_point = (random.randrange(WIDTH), random.randrange(HEIGHT))
+        self.ai_update_time = pygame.time.get_ticks()
+        self.ai_update_interval = 1000  # Update AI every 1 second
+        self.continuous_hits = 0  # Track continuous hits from player
 
     def rotate(self):
         now = pygame.time.get_ticks()
@@ -163,12 +235,119 @@ class Mob(pygame.sprite.Sprite):
 
     def update(self):
         self.rotate()
-        self.rect.x += self.speedx
-        self.rect.y += self.speedy
-        if self.rect.top > HEIGHT + 10 or self.rect.left < -100 or self.rect.right > WIDTH + 100:
+        
+        # Update AI behavior every 1 second
+        now = pygame.time.get_ticks()
+        if now - self.ai_update_time > self.ai_update_interval:
+            self.ai_update_time = now
+            self.update_behavior()
+            
+        # Execute current behavior
+        if self.behavior == 'patrol':
+            self.patrol()
+        elif self.behavior == 'chase':
+            self.chase()
+        elif self.behavior == 'evade':
+            self.evade()
+            
+        # Screen wrapping
+        if self.rect.top > HEIGHT + 10:
+            self.rect.bottom = random.randrange(-100, -40)
             self.rect.x = random.randrange(WIDTH - self.rect.width)
-            self.rect.y = random.randrange(-100, -40)
             self.speedy = random.randrange(1, 8)
+        if self.rect.left < -100:
+            self.rect.right = WIDTH + 100
+        if self.rect.right > WIDTH + 100:
+            self.rect.left = -100
+            
+    def update_behavior(self):
+        # Behavior switching logic
+        if self.target:  # Ensure target is available
+            player_shield = self.target.shield
+            
+            # Check if continuous hits trigger evade mode
+            if self.continuous_hits >= 3:
+                self.behavior = 'evade'
+                self.continuous_hits = 0  # Reset after entering evade
+            else:
+                # Determine behavior based on player shield
+                if player_shield > 60:
+                    # Player has high shield, enemies attack more
+                    self.behavior = 'chase'
+                elif player_shield < 30:
+                    # Player has low shield, enemies surround more
+                    self.behavior = 'patrol'
+                else:
+                    # Random behavior in middle range
+                    self.behavior = random.choice(['patrol', 'chase'])
+        
+    def patrol(self):
+        # Patrol behavior: move towards patrol point, then pick new one when close
+        # When player shield is low, patrol points cluster around player
+        if self.target and self.target.shield < 30:
+            # Surround behavior: patrol points around player
+            angle = random.uniform(0, 2 * 3.14159)
+            radius = random.randrange(100, 200)
+            target_x = self.target.rect.centerx + radius * math.cos(angle)
+            target_y = self.target.rect.centery + radius * math.sin(angle)
+            self.patrol_point = (target_x, target_y)
+        else:
+            # Regular patrol: random points
+            self.patrol_point = (random.randrange(WIDTH), random.randrange(HEIGHT//2))
+            
+        dx = self.patrol_point[0] - self.rect.centerx
+        dy = self.patrol_point[1] - self.rect.centery
+        distance = (dx**2 + dy**2)**0.5
+        
+        if distance < 50:
+            # Pick new patrol point when close
+            if self.target and self.target.shield < 30:
+                angle = random.uniform(0, 2 * 3.14159)
+                radius = random.randrange(100, 200)
+                target_x = self.target.rect.centerx + radius * math.cos(angle)
+                target_y = self.target.rect.centery + radius * math.sin(angle)
+                self.patrol_point = (target_x, target_y)
+            else:
+                self.patrol_point = (random.randrange(WIDTH), random.randrange(HEIGHT//2))
+        else:
+            # Normalize direction
+            if distance != 0:
+                dx /= distance
+                dy /= distance
+            
+            # Move towards patrol point
+            self.speedx = dx * 3
+            self.speedy = dy * 3
+            
+    def chase(self):
+        # Chase behavior: move towards target (player)
+        if self.target:
+            dx = self.target.rect.centerx - self.rect.centerx
+            dy = self.target.rect.centery - self.rect.centery
+            distance = (dx**2 + dy**2)**0.5
+            
+            if distance != 0:
+                dx /= distance
+                dy /= distance
+            
+            # Move towards target
+            self.speedx = dx * 5
+            self.speedy = dy * 5
+            
+    def evade(self):
+        # Evade behavior: move away from target (player)
+        if self.target:
+            dx = self.target.rect.centerx - self.rect.centerx
+            dy = self.target.rect.centery - self.rect.centery
+            distance = (dx**2 + dy**2)**0.5
+            
+            if distance != 0:
+                dx /= distance
+                dy /= distance
+            
+            # Move away from target
+            self.speedx = -dx * 6
+            self.speedy = -dy * 6
 
 class Bullet(pygame.sprite.Sprite):
     def __init__(self, x, y):
@@ -302,7 +481,7 @@ while running:
         player = Player()
         all_sprites.add(player)
         for i in range(8):
-            newmob()
+            newmob(player)
         score = 0
 
     # keep loop running at the right speed
@@ -317,17 +496,21 @@ while running:
     all_sprites.update()
 
     # check to see if a bullet hit a mob
-    hits = pygame.sprite.groupcollide(mobs, bullets, True, True)
-    for hit in hits:
-        score += 50 - hit.radius
+    hits = pygame.sprite.groupcollide(mobs, bullets, False, True)
+    for mob, bullet_list in hits.items():
+        # Increment continuous hits for this mob
+        mob.continuous_hits += len(bullet_list)
+        score += 50 - mob.radius
         random.choice(expl_sounds).play()
-        expl = Explosion(hit.rect.center, 'lg')
+        expl = Explosion(mob.rect.center, 'lg')
         all_sprites.add(expl)
         if random.random() > 0.9:
-            pow = Pow(hit.rect.center)
+            pow = Pow(mob.rect.center)
             all_sprites.add(pow)
             powerups.add(pow)
-        newmob()
+        # Remove the mob after handling hit
+        mob.kill()
+        newmob(player)
 
     # check to see if a mob hit the player
     hits = pygame.sprite.spritecollide(player, mobs, True, pygame.sprite.collide_circle)
@@ -335,7 +518,7 @@ while running:
         player.shield -= hit.radius * 2
         expl = Explosion(hit.rect.center, 'sm')
         all_sprites.add(expl)
-        newmob()
+        newmob(player)
         if player.shield <= 0:
             player_die_sound.play()
             death_explosion = Explosion(player.rect.center, 'player')
@@ -367,6 +550,55 @@ while running:
     draw_text(screen, str(score), 18, WIDTH / 2, 10)
     draw_shield_bar(screen, 5, 5, player.shield)
     draw_lives(screen, WIDTH - 100, 5, player.lives, player_mini_img)
+    
+    # Draw skill panel if open
+    if player.skill_panel_open:
+        # Draw panel background
+        panel_rect = pygame.Rect(100, 100, WIDTH - 200, HEIGHT - 200)
+        pygame.draw.rect(screen, (50, 50, 50), panel_rect)
+        pygame.draw.rect(screen, WHITE, panel_rect, 2)
+        
+        # Draw skill options
+        draw_text(screen, "Skill Panel (Press 1/2/3 to select)", 24, WIDTH / 2, 130)
+        draw_text(screen, "1. Dash - Short teleport (5s cooldown)", 18, WIDTH / 2, 200)
+        draw_text(screen, "2. Freeze - Slow enemies (3s duration, 10s cooldown)", 18, WIDTH / 2, 250)
+        draw_text(screen, "3. Shield - Invincibility (3s duration, 8s cooldown)", 18, WIDTH / 2, 300)
+        draw_text(screen, "Press Q to close", 18, WIDTH / 2, 380)
+        
+    # Draw skill cooldowns
+    draw_text(screen, "Skills Cooldown:", 18, 10, 40)
+    now = pygame.time.get_ticks()
+    
+    # Dash cooldown
+    dash_cooldown = player.skills['dash']['cooldown'] - (now - player.skills['dash']['last_used'])
+    if dash_cooldown > 0:
+        draw_text(screen, f"Dash: {dash_cooldown // 1000}s", 16, 10, 60)
+    else:
+        draw_text(screen, "Dash: Ready", 16, 10, 60)
+    
+    # Freeze cooldown
+    freeze_cooldown = player.skills['freeze']['cooldown'] - (now - player.skills['freeze']['last_used'])
+    if freeze_cooldown > 0:
+        draw_text(screen, f"Freeze: {freeze_cooldown // 1000}s", 16, 10, 80)
+    else:
+        draw_text(screen, "Freeze: Ready", 16, 10, 80)
+    
+    # Shield cooldown
+    shield_cooldown = player.skills['shield']['cooldown'] - (now - player.skills['shield']['last_used'])
+    if shield_cooldown > 0:
+        draw_text(screen, f"Shield: {shield_cooldown // 1000}s", 16, 10, 100)
+    else:
+        draw_text(screen, "Shield: Ready", 16, 10, 100)
+        
+    # Draw active skill indicator
+    for skill_name, skill in player.skills.items():
+        if skill['active']:
+            remaining_time = player.skill_duration - (now - player.skill_active_time)
+            if skill_name == 'freeze':
+                draw_text(screen, f"Freeze Active: {remaining_time // 1000}s", 18, WIDTH - 150, 40)
+            elif skill_name == 'shield':
+                draw_text(screen, f"Shield Active: {remaining_time // 1000}s", 18, WIDTH - 150, 40)
+    
     # *after* drawing everything, flip the display
     pygame.display.flip()
 
